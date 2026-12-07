@@ -258,8 +258,21 @@ std::optional<std::string> HttpProxyMapper::MapName(
       }
     }
   }
+  // The server name is interpolated verbatim into the CONNECT request
+  // line and Host header. Reject control characters (CR, LF and other
+  // controls) so a crafted channel target cannot inject headers or
+  // smuggle a second request into the stream the proxy parses.
+  std::string connect_server =
+      MaybeAddDefaultPort(absl::StripPrefix(uri->path(), "/"));
+  for (char c : connect_server) {
+    if (c < 0x20 || c == 0x7f) {
+      LOG(ERROR) << "refusing to use proxy for target with control "
+                    "characters in server name";
+      return std::nullopt;
+    }
+  }
   *args = args->Set(GRPC_ARG_HTTP_CONNECT_SERVER,
-                    MaybeAddDefaultPort(absl::StripPrefix(uri->path(), "/")));
+                    std::move(connect_server));
   if (user_cred.has_value()) {
     // Use base64 encoding for user credentials as stated in RFC 7617
     std::string encoded_user_cred = absl::Base64Escape(*user_cred);

@@ -264,6 +264,20 @@ void HttpConnectClientHandshaker::DoHandshake(
     InvokeOnHandshakeDone(args, std::move(on_handshake_done), absl::OkStatus());
     return;
   }
+  // Defence in depth: the server name is interpolated verbatim into the
+  // CONNECT request line and Host header. Refuse control characters
+  // (CR, LF and others) so a GRPC_ARG_HTTP_CONNECT_SERVER value arriving
+  // from any mapper cannot inject headers or smuggle a second request
+  // into the stream the proxy parses.
+  for (char c : *server_name) {
+    if (c < 0x20 || c == 0x7f) {
+      InvokeOnHandshakeDone(
+          args, std::move(on_handshake_done),
+          absl::InvalidArgumentError(
+              "HTTP CONNECT server name contains control characters"));
+      return;
+    }
+  }
   // Get headers from channel args.
   std::optional<absl::string_view> arg_header_string =
       args->args.GetString(GRPC_ARG_HTTP_CONNECT_HEADERS);
