@@ -649,15 +649,23 @@ void RetryFilter::LegacyCallData::CallAttempt::OnPerAttemptRecvTimerLocked(
   CallCombinerClosureList closures;
   if (call_attempt->per_attempt_recv_timer_handle_ != TaskHandle::kInvalid) {
     call_attempt->per_attempt_recv_timer_handle_ = TaskHandle::kInvalid;
-    // Cancel this attempt.
-    // TODO(roth): When implementing hedging, we should not cancel the
-    // current attempt.
-    call_attempt->MaybeAddBatchForCancelOp(
-        absl::CancelledError("retry perAttemptRecvTimeout exceeded"),
-        &closures);
-    // Check whether we should retry.
+    // Check whether we should retry BEFORE cancelling the attempt: if
+    // no retry is available (throttled, or the retry budget is
+    // exhausted), cancelling first and then committing leaves the
+    // cancellation standing, so a healthy-but-slow call fails
+    // CANCELLED instead of succeeding.  Evaluating ShouldRetry first
+    // is safe: MaybeAddBatchForCancelOp only queues the cancel batch
+    // (it runs when closures are run below), and ShouldRetry's
+    // accounting (RecordFailure, num_attempts_completed_) still runs
+    // exactly once on both paths.
     if (call_attempt->ShouldRetry(/*status=*/std::nullopt,
                                   /*server_pushback_ms=*/std::nullopt)) {
+      // Cancel this attempt.
+      // TODO(roth): When implementing hedging, we should not cancel the
+      // current attempt.
+      call_attempt->MaybeAddBatchForCancelOp(
+          absl::CancelledError("retry perAttemptRecvTimeout exceeded"),
+          &closures);
       // Mark current attempt as abandoned.
       call_attempt->Abandon();
       // We are retrying.  Start backoff timer.
