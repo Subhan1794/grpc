@@ -17,6 +17,7 @@
 #ifndef GRPC_SRC_CORE_XDS_GRPC_XDS_HTTP_FILTER_H
 #define GRPC_SRC_CORE_XDS_GRPC_XDS_HTTP_FILTER_H
 
+#include <cstddef>
 #include <optional>
 #include <string>
 
@@ -36,6 +37,17 @@
 #include "absl/strings/string_view.h"
 
 namespace grpc_core {
+
+// Maximum number of HTTP filters allowed in a single HttpConnectionManager,
+// counting filters nested inside composite filters (see CountFilters()).
+// Each filter in the chain adds stack frames when the filter chain is
+// instantiated for an RPC, so an unbounded filter list lets a control plane
+// crash the process with a stack overflow: a Listener with ~14,100 fault
+// filters segfaults a client using the default 8 MB stack (the crash goes
+// away with a 64 MB stack, and no RPC is needed for the config to be
+// accepted). Realistic configurations use a handful of filters; 100 leaves
+// ample headroom while staying far below the observed crash threshold.
+constexpr size_t kMaxHttpFilters = 100;
 
 class XdsHttpFilterFactory {
  public:
@@ -66,6 +78,16 @@ class XdsHttpFilterFactory {
       absl::string_view instance_name,
       const XdsResourceType::DecodeContext& context,
       const XdsExtension& extension, ValidationErrors* errors) const = 0;
+
+  // Returns the number of filters in the filter chain rooted at the given
+  // config, including the filter itself and any filters nested inside it
+  // (e.g. the filters in a composite filter's filter_chain). Used to
+  // enforce kMaxHttpFilters on the total number of HTTP filters in a
+  // Listener. Defaults to 1; factories whose configs can contain nested
+  // filters must override this to count them recursively.
+  virtual size_t CountFilters(const FilterConfig& /*config*/) const {
+    return 1;
+  }
 
   // Returns a new filter config that takes into account any necessary
   // overrides.  May also add objects to config from the blackboard.

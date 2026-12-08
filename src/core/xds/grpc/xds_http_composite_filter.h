@@ -46,6 +46,7 @@ class XdsHttpCompositeFilterFactory final : public XdsHttpFilterFactory {
       absl::string_view instance_name,
       const XdsResourceType::DecodeContext& context,
       const XdsExtension& extension, ValidationErrors* errors) const override;
+  size_t CountFilters(const FilterConfig& config) const override;
   RefCountedPtr<const FilterConfig> MergeConfigs(
       RefCountedPtr<const FilterConfig> top_level_config,
       RefCountedPtr<const FilterConfig> virtual_host_override_config,

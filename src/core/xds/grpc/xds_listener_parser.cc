@@ -49,6 +49,7 @@
 #include "src/core/util/validation_errors.h"
 #include "src/core/xds/grpc/xds_common_types.h"
 #include "src/core/xds/grpc/xds_common_types_parser.h"
+#include "src/core/xds/grpc/xds_http_filter.h"
 #include "src/core/xds/grpc/xds_route_config_parser.h"
 #include "src/core/xds/grpc/xds_tls_context_parser.h"
 #include "src/core/xds/xds_client/xds_resource_type.h"
@@ -61,16 +62,6 @@
 namespace grpc_core {
 
 namespace {
-
-// Maximum number of HTTP filters allowed in a single HttpConnectionManager.
-// Each filter in the chain adds stack frames when the filter chain is
-// instantiated for an RPC, so an unbounded filter list lets a control plane
-// crash the process with a stack overflow: a Listener with ~14,100 fault
-// filters segfaults a client using the default 8 MB stack (the crash goes
-// away with a 64 MB stack, and no RPC is needed for the config to be
-// accepted). Realistic configurations use a handful of filters; 100 leaves
-// ample headroom while staying far below the observed crash threshold.
-constexpr size_t kMaxHttpFilters = 100;
 
 struct FilterChain {
   struct FilterChainMatch {
@@ -268,6 +259,13 @@ XdsListenerResource::HttpConnectionManager HttpConnectionManagerParse(
             http_connection_manager_proto, &num_filters);
     std::set<absl::string_view> names_seen;
     const size_t original_error_size = errors->size();
+    // Total number of filters parsed so far, counting filters nested
+    // inside composite filters (see XdsHttpFilterFactory::CountFilters()).
+    // Checked as each filter is parsed, so a chain that exceeds the cap is
+    // rejected during parsing instead of after the whole chain has been
+    // parsed.
+    size_t total_filter_count = 0;
+    bool too_many_filters = false;
     for (size_t i = 0; i < num_filters; ++i) {
       ValidationErrors::ScopedField field(errors, absl::StrCat("[", i, "]"));
       const auto* http_filter = http_filters[i];
@@ -322,13 +320,17 @@ XdsListenerResource::HttpConnectionManager HttpConnectionManagerParse(
                 http_filter);
         entry.filter_config =
             factory->ParseTopLevelConfig(name, context, *extension, errors);
+        if (entry.filter_config != nullptr) {
+          total_filter_count += factory->CountFilters(*entry.filter_config);
+          if (total_filter_count > kMaxHttpFilters) {
+            errors->AddError(absl::StrCat("too many HTTP filters: ",
+                                          total_filter_count, " (max ",
+                                          kMaxHttpFilters, ")"));
+            too_many_filters = true;
+            break;
+          }
+        }
       }
-    }
-    if (http_connection_manager.http_filters.size() > kMaxHttpFilters) {
-      errors->AddError(absl::StrCat(
-          "too many HTTP filters: ",
-          http_connection_manager.http_filters.size(), " (max ",
-          kMaxHttpFilters, ")"));
     }
     if (errors->size() == original_error_size &&
         http_connection_manager.http_filters.empty()) {
@@ -338,23 +340,29 @@ XdsListenerResource::HttpConnectionManager HttpConnectionManagerParse(
     // non-terminal. Note that this check is being performed in a separate loop
     // to take care of the case where there are two terminal filters in the list
     // out of which only one gets added in the final list.
-    for (const auto& http_filter : http_connection_manager.http_filters) {
-      const XdsHttpFilterFactory* factory =
-          http_filter_registry.GetFilterForTopLevelType(
-              http_filter.config_proto_type);
-      if (&http_filter != &http_connection_manager.http_filters.back()) {
-        // Filters before the last filter must not be terminal.
-        if (factory->IsTerminalFilter()) {
-          errors->AddError(absl::StrCat(
-              "terminal filter for config type ", http_filter.config_proto_type,
-              " must be the last filter in the chain"));
-        }
-      } else {
-        // The last filter must be terminal.
-        if (!factory->IsTerminalFilter()) {
-          errors->AddError(absl::StrCat("non-terminal filter for config type ",
-                                        http_filter.config_proto_type,
-                                        " is the last filter in the chain"));
+    // Skipped when the chain was rejected for exceeding the filter cap, so
+    // that the truncated chain does not produce spurious errors.
+    if (!too_many_filters) {
+      for (const auto& http_filter : http_connection_manager.http_filters) {
+        const XdsHttpFilterFactory* factory =
+            http_filter_registry.GetFilterForTopLevelType(
+                http_filter.config_proto_type);
+        if (&http_filter != &http_connection_manager.http_filters.back()) {
+          // Filters before the last filter must not be terminal.
+          if (factory->IsTerminalFilter()) {
+            errors->AddError(absl::StrCat(
+                "terminal filter for config type ",
+                http_filter.config_proto_type,
+                " must be the last filter in the chain"));
+          }
+        } else {
+          // The last filter must be terminal.
+          if (!factory->IsTerminalFilter()) {
+            errors->AddError(absl::StrCat(
+                "non-terminal filter for config type ",
+                http_filter.config_proto_type,
+                " is the last filter in the chain"));
+          }
         }
       }
     }

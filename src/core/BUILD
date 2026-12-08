@@ -6939,6 +6939,7 @@ grpc_cc_library(
         "xds_bootstrap_grpc",
         "xds_common_types",
         "xds_common_types_parser",
+        "xds_http_filter",
         "xds_http_filter_registry",
         "xds_listener",
         "xds_route_config_parser",

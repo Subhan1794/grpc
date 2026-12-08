@@ -32,11 +32,14 @@
 #include "envoy/config/core/v3/config_source.pb.h"
 #include "envoy/config/core/v3/protocol.pb.h"
 #include "envoy/config/listener/v3/listener.pb.h"
+#include "envoy/extensions/common/matching/v3/extension_matcher.pb.h"
+#include "envoy/extensions/filters/http/composite/v3/composite.pb.h"
 #include "envoy/extensions/filters/http/fault/v3/fault.pb.h"
 #include "envoy/extensions/filters/http/rbac/v3/rbac.pb.h"
 #include "envoy/extensions/filters/http/router/v3/router.pb.h"
 #include "envoy/extensions/filters/network/http_connection_manager/v3/http_connection_manager.pb.h"
 #include "envoy/extensions/transport_sockets/tls/v3/tls.pb.h"
+#include "envoy/type/matcher/v3/http_inputs.pb.h"
 #include "envoy/type/matcher/v3/string.pb.h"
 #include "src/core/lib/address_utils/sockaddr_utils.h"
 #include "src/core/lib/debug/trace.h"
@@ -67,12 +70,16 @@
 #include "absl/strings/string_view.h"
 
 using envoy::config::listener::v3::Listener;
+using envoy::extensions::common::matching::v3::ExtensionWithMatcher;
+using envoy::extensions::filters::http::composite::v3::Composite;
+using envoy::extensions::filters::http::composite::v3::ExecuteFilterAction;
 using envoy::extensions::filters::http::fault::v3::HTTPFault;
 using envoy::extensions::filters::http::rbac::v3::RBAC;
 using envoy::extensions::filters::http::router::v3::Router;
 using envoy::extensions::filters::network::http_connection_manager::v3::
     HttpConnectionManager;
 using envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext;
+using envoy::type::matcher::v3::HttpRequestHeaderMatchInput;
 
 namespace grpc_core {
 namespace testing {
@@ -249,6 +256,31 @@ class HttpConnectionManagerTest
     if (GetParam().in_api_listener) return "api_listener.api_listener";
     // Server.
     return "default_filter_chain.filters[0].typed_config";
+  }
+
+  // Builds an ExtensionWithMatcher for a composite filter whose matcher
+  // runs a single filter: the filter packed into the ExecuteFilterAction's
+  // typed_config. Used to nest composite filters inside each other.
+  template <typename T>
+  static ExtensionWithMatcher MakeCompositeFilterWithSingleFilter(
+      const T& filter) {
+    ExtensionWithMatcher extension_with_matcher;
+    extension_with_matcher.mutable_extension_config()
+        ->mutable_typed_config()
+        ->PackFrom(Composite());
+    auto* matcher_tree =
+        extension_with_matcher.mutable_xds_matcher()->mutable_matcher_tree();
+    HttpRequestHeaderMatchInput input;
+    input.set_header_name("header_name");
+    matcher_tree->mutable_input()->mutable_typed_config()->PackFrom(input);
+    ExecuteFilterAction execute_filter_action;
+    execute_filter_action.mutable_typed_config()
+        ->mutable_typed_config()
+        ->PackFrom(filter);
+    auto* map = matcher_tree->mutable_exact_match_map()->mutable_map();
+    (*map)["header_value"].mutable_action()->mutable_typed_config()->PackFrom(
+        execute_filter_action);
+    return extension_with_matcher;
   }
 };
 
@@ -622,7 +654,103 @@ TEST_P(HttpConnectionManagerTest, TooManyHttpFilters) {
                    ".value["
                    "envoy.extensions.filters.network.http_connection_manager.v3"
                    ".HttpConnectionManager].http_filters "
-                   "error:too many HTTP filters: 102 (max 100)]"))
+                   "error:too many HTTP filters: 101 (max 100)]"))
+      << decode_result.resource.status();
+}
+
+TEST_P(HttpConnectionManagerTest, TooManyHttpFiltersNestedInComposite) {
+  // One top-level composite filter whose ExecuteFilterAction filter_chain
+  // holds 101 filters, plus the terminal router filter: 102 filters in
+  // total, so the Listener must be rejected even though only 2 filters
+  // appear at the top level.
+  HttpConnectionManager hcm;
+  auto* composite_filter = hcm.add_http_filters();
+  composite_filter->set_name("composite");
+  ExtensionWithMatcher extension_with_matcher;
+  extension_with_matcher.mutable_extension_config()
+      ->mutable_typed_config()
+      ->PackFrom(Composite());
+  auto* matcher_tree =
+      extension_with_matcher.mutable_xds_matcher()->mutable_matcher_tree();
+  HttpRequestHeaderMatchInput input;
+  input.set_header_name("header_name");
+  matcher_tree->mutable_input()->mutable_typed_config()->PackFrom(input);
+  ExecuteFilterAction execute_filter_action;
+  for (int i = 0; i < 101; ++i) {
+    auto* nested_filter =
+        execute_filter_action.mutable_filter_chain()->add_typed_config();
+    if (GetParam().in_api_listener) {
+      // Client.
+      nested_filter->mutable_typed_config()->PackFrom(HTTPFault());
+    } else {
+      // Server (fault filter is client-only).
+      nested_filter->mutable_typed_config()->PackFrom(RBAC());
+    }
+  }
+  auto* map = matcher_tree->mutable_exact_match_map()->mutable_map();
+  (*map)["header_value"].mutable_action()->mutable_typed_config()->PackFrom(
+      execute_filter_action);
+  composite_filter->mutable_typed_config()->PackFrom(extension_with_matcher);
+  auto* filter = hcm.add_http_filters();
+  filter->set_name("router");
+  filter->mutable_typed_config()->PackFrom(Router());
+  auto* rds = hcm.mutable_rds();
+  rds->set_route_config_name("rds_name");
+  rds->mutable_config_source()->mutable_self();
+  Listener listener = MakeListener(hcm);
+  std::string serialized_resource;
+  ASSERT_TRUE(listener.SerializeToString(&serialized_resource));
+  auto* resource_type = XdsListenerResourceType::Get();
+  auto decode_result =
+      resource_type->Decode(decode_context_, serialized_resource);
+  EXPECT_EQ(decode_result.resource.status().code(),
+            absl::StatusCode::kInvalidArgument);
+  // Both the per-chain cap and the recursive total count fire; assert on
+  // the total-count error.
+  EXPECT_THAT(decode_result.resource.status().message(),
+              ::testing::HasSubstr("too many HTTP filters: 102 (max 100)"))
+      << decode_result.resource.status();
+}
+
+TEST_P(HttpConnectionManagerTest, TooDeeplyNestedCompositeFilters) {
+  // Nest composite filters 17 deep: each level's ExecuteFilterAction runs
+  // a single filter, which is the next level's composite filter, down to
+  // a fault (client) or RBAC (server) filter at the innermost level. The
+  // parse must reject this: each nesting level adds stack frames during
+  // parsing, so unbounded nesting would overflow the stack before the
+  // total filter count is ever checked.
+  ExtensionWithMatcher nested;
+  if (GetParam().in_api_listener) {
+    // Client.
+    nested = MakeCompositeFilterWithSingleFilter(HTTPFault());
+  } else {
+    // Server (fault filter is client-only).
+    nested = MakeCompositeFilterWithSingleFilter(RBAC());
+  }
+  for (int i = 0; i < 16; ++i) {
+    nested = MakeCompositeFilterWithSingleFilter(nested);
+  }
+  HttpConnectionManager hcm;
+  auto* filter = hcm.add_http_filters();
+  filter->set_name("composite");
+  filter->mutable_typed_config()->PackFrom(nested);
+  filter = hcm.add_http_filters();
+  filter->set_name("router");
+  filter->mutable_typed_config()->PackFrom(Router());
+  auto* rds = hcm.mutable_rds();
+  rds->set_route_config_name("rds_name");
+  rds->mutable_config_source()->mutable_self();
+  Listener listener = MakeListener(hcm);
+  std::string serialized_resource;
+  ASSERT_TRUE(listener.SerializeToString(&serialized_resource));
+  auto* resource_type = XdsListenerResourceType::Get();
+  auto decode_result =
+      resource_type->Decode(decode_context_, serialized_resource);
+  EXPECT_EQ(decode_result.resource.status().code(),
+            absl::StatusCode::kInvalidArgument);
+  EXPECT_THAT(
+      decode_result.resource.status().message(),
+      ::testing::HasSubstr("composite filter nesting exceeds max depth of 16"))
       << decode_result.resource.status();
 }
 

@@ -34,6 +34,7 @@
 #include "src/core/xds/grpc/xds_matcher_context.h"
 #include "src/core/xds/grpc/xds_matcher_parse.h"
 #include "src/core/xds/xds_client/xds_client.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 
 namespace grpc_core {
@@ -65,6 +66,25 @@ void XdsHttpCompositeFilterFactory::AddFilter(
 }
 
 namespace {
+
+// Maximum nesting depth of composite filters. Each nesting level adds stack
+// frames when the filter chain is parsed (ParseTopLevelConfig() re-enters
+// through ParseFilter() for a nested composite filter), so unbounded
+// nesting lets a control plane crash the process with a stack overflow
+// during parsing. The matcher-tree parser already caps its own recursion
+// at 16, but it restarts its depth count for each nested composite filter,
+// so the depth must be tracked here. The same bound is used for
+// consistency with that cap; realistic configurations nest at most one or
+// two levels deep.
+constexpr int kMaxCompositeFilterNestingDepth = 16;
+
+// Current nesting depth of composite filter parsing on this thread.
+// ParseTopLevelConfig() and ParseOverrideConfig() both funnel through
+// ParseMatcher(), so this tracks the depth across the recursive re-entries
+// via ParseFilter(). Decoding of a single resource happens on one thread
+// and the depth is restored to zero when the outermost parse returns, so
+// concurrent decodes on other threads are unaffected.
+thread_local int g_composite_filter_nesting_depth = 0;
 
 // Matcher action factory for SkipFilter.
 class SkipFilterActionFactory final : public XdsMatcherActionFactory {
@@ -118,6 +138,15 @@ class ExecuteFilterActionFactory final : public XdsMatcherActionFactory {
       const auto* const* typed_configs =
           envoy_extensions_filters_http_composite_v3_FilterChainConfiguration_typed_config(
               filter_chain, &num_filters);
+      // A single filter_chain is a subset of the Listener's total filter
+      // count, so it can never legitimately exceed kMaxHttpFilters.
+      // Reject it here, during parsing, instead of letting an unbounded
+      // nested chain be parsed in full before the total count is checked.
+      if (num_filters > kMaxHttpFilters) {
+        errors->AddError(absl::StrCat(
+            "too many filters in composite filter_chain: ", num_filters,
+            " (max ", kMaxHttpFilters, ")"));
+      }
       for (size_t i = 0; i < num_filters; ++i) {
         const auto* typed_config = typed_configs[i];
         filters.push_back(
@@ -186,13 +215,22 @@ class ExecuteFilterActionFactory final : public XdsMatcherActionFactory {
 std::unique_ptr<XdsMatcher> ParseMatcher(
     const XdsResourceType::DecodeContext& context,
     const xds_type_matcher_v3_Matcher* matcher, ValidationErrors* errors) {
+  if (g_composite_filter_nesting_depth >= kMaxCompositeFilterNestingDepth) {
+    errors->AddError(absl::StrCat(
+        "composite filter nesting exceeds max depth of ",
+        kMaxCompositeFilterNestingDepth));
+    return nullptr;
+  }
+  ++g_composite_filter_nesting_depth;
   XdsMatcherActionRegistry action_registry;
   action_registry.AddActionFactory(std::make_unique<SkipFilterActionFactory>());
   action_registry.AddActionFactory(
       std::make_unique<ExecuteFilterActionFactory>());
-  return ParseXdsMatcher(context, matcher, action_registry,
-                         RpcMatchContext::Type(),
-                         /*allow_keep_matching=*/false, errors);
+  auto parsed_matcher = ParseXdsMatcher(context, matcher, action_registry,
+                                        RpcMatchContext::Type(),
+                                        /*allow_keep_matching=*/false, errors);
+  --g_composite_filter_nesting_depth;
+  return parsed_matcher;
 }
 
 }  // namespace
@@ -276,6 +314,35 @@ XdsHttpCompositeFilterFactory::ParseOverrideConfig(
           extension_with_matcher),
       errors);
   return config;
+}
+
+size_t XdsHttpCompositeFilterFactory::CountFilters(
+    const FilterConfig& config) const {
+  const auto& composite_config =
+      DownCast<const CompositeFilter::Config&>(config);
+  // The composite filter itself.
+  size_t count = 1;
+  if (composite_config.matcher == nullptr) return count;
+  composite_config.matcher->ForEachAction(
+      [&](const XdsMatcher::Action& action) {
+        if (action.type() != CompositeFilter::ExecuteFilterAction::Type()) {
+          return;
+        }
+        const auto& execute_filter_action =
+            DownCast<const CompositeFilter::ExecuteFilterAction&>(action);
+        for (const auto& filter : execute_filter_action.filter_chain()) {
+          if (filter.factory != nullptr &&
+              filter.filter_config != nullptr) {
+            // Counts the nested filter itself plus any filters nested
+            // inside it, recursing into nested composite filters.
+            count += filter.factory->CountFilters(*filter.filter_config);
+          } else {
+            // Filter failed to parse; count the entry itself.
+            ++count;
+          }
+        }
+      });
+  return count;
 }
 
 RefCountedPtr<const FilterConfig> XdsHttpCompositeFilterFactory::MergeConfigs(
