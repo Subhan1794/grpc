@@ -1982,12 +1982,14 @@ TEST_F(XdsCompositeFilterTest, ParseTopLevelConfigTerminalFilter) {
             "error:terminal filters may not be used under composite filter]");
 }
 
-TEST_F(XdsCompositeFilterTest, ParseTopLevelConfigNestedCompositeRejected) {
-  // A composite filter nested inside another composite filter must be
-  // rejected at parse time: building the filter chain for a nested
-  // composite segfaults the client (C-L925-1: SIGSEGV, RIP=0, on a
-  // single hostile ADS Listener response), so the config is NACKed
-  // instead of crashing.
+TEST_F(XdsCompositeFilterTest, ParseTopLevelConfigNestedCompositeAccepted) {
+  // A composite filter nested inside another composite filter must parse
+  // successfully: CompositeFilter::Init() now builds child chains with
+  // GRPC_ARG_USE_V3_STACK=1, so the nested composite is chained as a
+  // genuine v3 interceptor instead of crashing the client at chain-build
+  // time (C-L925-1: SIGSEGV, RIP=0, on a single hostile ADS Listener
+  // response). Nested composites are legal config, so they are accepted
+  // rather than NACKed.
   ExtensionWithMatcher inner_extension_with_matcher;
   inner_extension_with_matcher.mutable_extension_config()
       ->mutable_typed_config()
@@ -2024,11 +2026,53 @@ TEST_F(XdsCompositeFilterTest, ParseTopLevelConfigNestedCompositeRejected) {
   XdsExtension extension = MakeXdsExtension(extension_with_matcher);
   auto config =
       factory_->ParseTopLevelConfig("", decode_context_, extension, &errors_);
-  // The error (not a null config) is what NACKs the resource: the outer
-  // parse still returns a config, but ValidationErrors is non-ok, so the
-  // Listener update is rejected instead of crashing the client.
-  EXPECT_FALSE(errors_.ok());
-  EXPECT_NE(config, nullptr);
+  ASSERT_TRUE(errors_.ok()) << errors_.status(
+      absl::StatusCode::kInvalidArgument, "unexpected errors");
+  ASSERT_NE(config, nullptr);
+}
+
+TEST_F(XdsCompositeFilterTest, ParseOverrideConfigNestedCompositeAccepted) {
+  // Same nested-composite shape as above, but arriving as an RDS
+  // per-route override config: ParseOverrideConfig() must accept it too,
+  // since the override's matcher actions flow through the same
+  // CompositeFilter::Init() chain build (C-L925-1).
+  ExtensionWithMatcher inner_extension_with_matcher;
+  inner_extension_with_matcher.mutable_extension_config()
+      ->mutable_typed_config()
+      ->PackFrom(Composite());
+  auto* inner_matcher_tree =
+      inner_extension_with_matcher.mutable_xds_matcher()
+          ->mutable_matcher_tree();
+  HttpRequestHeaderMatchInput inner_input;
+  inner_input.set_header_name("header_name");
+  inner_matcher_tree->mutable_input()->mutable_typed_config()->PackFrom(
+      inner_input);
+  auto* inner_map =
+      inner_matcher_tree->mutable_exact_match_map()->mutable_map();
+  (*inner_map)["header_value"]
+      .mutable_action()
+      ->mutable_typed_config()
+      ->PackFrom(SkipFilter());
+  ExtensionWithMatcherPerRoute extension_with_matcher_per_route;
+  auto* matcher_tree = extension_with_matcher_per_route.mutable_xds_matcher()
+                           ->mutable_matcher_tree();
+  HttpRequestHeaderMatchInput input;
+  input.set_header_name("header_name");
+  matcher_tree->mutable_input()->mutable_typed_config()->PackFrom(input);
+  ExecuteFilterAction execute_filter_action;
+  execute_filter_action.mutable_typed_config()
+      ->mutable_typed_config()
+      ->PackFrom(inner_extension_with_matcher);
+  auto* map = matcher_tree->mutable_exact_match_map()->mutable_map();
+  (*map)["header_value"].mutable_action()->mutable_typed_config()->PackFrom(
+      execute_filter_action);
+  XdsExtension extension =
+      MakeXdsExtension(extension_with_matcher_per_route);
+  auto config = factory_->ParseOverrideConfig("", decode_context_, extension,
+                                              &errors_);
+  ASSERT_TRUE(errors_.ok()) << errors_.status(
+      absl::StatusCode::kInvalidArgument, "unexpected errors");
+  ASSERT_NE(config, nullptr);
 }
 
 TEST_F(XdsCompositeFilterTest, ParseTopLevelConfigTypedStruct) {

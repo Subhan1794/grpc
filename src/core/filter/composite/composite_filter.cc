@@ -102,6 +102,18 @@ class InterceptionChainBuilderWrapper final : public FilterChainBuilder {
 
 void CompositeFilter::Init(const ChannelArgs& args) {
   if (config_->matcher == nullptr) return;
+  // Build the child filter chains as a v3 interception chain: child
+  // filters that are V3InterceptorToV2Bridge subclasses (e.g. a nested
+  // CompositeFilter or ExtProcFilter) must see GRPC_ARG_USE_V3_STACK=1,
+  // so that their bridge is disabled and they are chained as genuine v3
+  // interceptors.  Otherwise the bridge ctor sets wrapped_destination_
+  // to a CallDestinationToNextV2Filter, and InterceptionChainBuilder
+  // walks the chain with DownCast<Interceptor*>(wrapped_destination_),
+  // reinterpret-casting that call destination to an Interceptor* and
+  // calling through a null function pointer (C-L925-1: SIGSEGV, RIP=0).
+  // This is the same pattern used by ServerConfigSelectorInterceptor,
+  // which also builds child chains with GRPC_ARG_USE_V3_STACK set.
+  const ChannelArgs v3_args = args.Set(GRPC_ARG_USE_V3_STACK, 1);
   // Populate filter_chain_map_ from config_.
   const bool is_server =
       args.GetBool(GRPC_ARG_IS_SERVER_FILTER_STACK).value_or(false);
@@ -114,7 +126,7 @@ void CompositeFilter::Init(const ChannelArgs& args) {
     auto& merged_configs = it->second;
     GRPC_CHECK_EQ(merged_configs.size(),
                   execute_filter_action.filter_chain().size());
-    InterceptionChainBuilder builder(args);
+    InterceptionChainBuilder builder(v3_args);
     InterceptionChainBuilderWrapper builder_wrapper(builder);
     for (size_t i = 0; i < merged_configs.size(); ++i) {
       const auto* factory = execute_filter_action.filter_chain()[i].factory;
