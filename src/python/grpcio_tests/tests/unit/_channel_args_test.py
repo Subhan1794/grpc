@@ -58,6 +58,27 @@ class ChannelArgsTest(unittest.TestCase):
                 options=invalid_arg,
             )
 
+    def test_server_config_fetcher_pointer_rejected(self):
+        # A raw __int__ value for grpc.server_config_fetcher used to
+        # be taken as a C pointer and dereferenced by core, crashing
+        # the process (SIGSEGV) at server creation. Only a genuine
+        # wrapped grpc_arg may supply the config fetcher.
+        with self.assertRaises(TypeError):
+            grpc.server(
+                futures.ThreadPoolExecutor(max_workers=1),
+                options=[("grpc.server_config_fetcher", TestPointerWrapper())],
+            )
+
+    def test_server_config_fetcher_int_rejected(self):
+        # A plain int for this key is equally meaningless: the fetcher
+        # must arrive as a wrapped grpc_arg (see server.pyx.pxi,
+        # which wraps the xDS fetcher via _wrap_grpc_arg).
+        with self.assertRaises(TypeError):
+            grpc.server(
+                futures.ThreadPoolExecutor(max_workers=1),
+                options=[("grpc.server_config_fetcher", 0xDEADBEEF)],
+            )
+
 
 if __name__ == "__main__":
     logging.basicConfig()
