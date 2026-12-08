@@ -839,13 +839,22 @@ std::string SerializeDiscoveryRequest(
 // whose error_detail grows with the size of the invalid resource (one
 // error per invalid route, cluster or listener) can itself exceed the
 // cap and never arrive -- the control plane then never sees the
-// rejection. Cap the error_detail just below 4 MiB, leaving headroom
-// for the rest of the request (type_url, resource names, nonce, version
-// info and framing), so a NACK always fits. NACKs whose error_detail is
-// already under the cap are sent byte-for-byte unchanged: the largest
-// NACK observed to land untruncated carried a 4,182,011-byte
-// error_detail, which is below this bound.
-constexpr size_t kMaxNackErrorDetailSize = 4 * 1024 * 1024 - 4096;
+// rejection. Budget the error_detail against the actual serialized size
+// of the rest of the request (type_url, resource names, nonce, version
+// info, node and framing), so the serialized NACK is guaranteed to stay
+// under the cap no matter how large those fields are: a fixed headroom
+// (e.g. 4 KiB) cannot guarantee that, since resource_names alone can
+// exceed it. NACKs whose error_detail already fits are sent byte-for-byte
+// unchanged: the largest NACK observed to land untruncated carried a
+// 4,182,011-byte error_detail.
+constexpr size_t kMaxDiscoveryRequestSize = 4 * 1024 * 1024;
+// The error_detail field itself adds at most this many bytes on top of
+// the message string: 1 byte for the error_detail field tag, up to 4
+// bytes for the google.rpc.Status length varint, 2 bytes for the code
+// field, 1 byte for the message field tag and up to 4 bytes for the
+// message length varint. (Every length here is below 2^22, so each
+// varint is at most 4 bytes.)
+constexpr size_t kMaxErrorDetailOverhead = 12;
 
 }  // namespace
 
@@ -871,10 +880,13 @@ std::string XdsClient::XdsChannel::AdsCall::CreateAdsRequest(
     envoy_service_discovery_v3_DiscoveryRequest_set_response_nonce(
         request, StdStringToUpbString(nonce));
   }
-  // Set error_detail if it's a NACK.
+  // Set error_detail if it's a NACK. The message itself is set below,
+  // after the rest of the request is built, so it can be budgeted against
+  // the actual serialized size of the other fields.
   std::string error_string_storage;
+  google_rpc_Status* error_detail = nullptr;
   if (!status.ok()) {
-    google_rpc_Status* error_detail =
+    error_detail =
         envoy_service_discovery_v3_DiscoveryRequest_mutable_error_detail(
             request, arena.ptr());
     // Hard-code INVALID_ARGUMENT as the status code.
@@ -884,33 +896,6 @@ std::string XdsClient::XdsChannel::AdsCall::CreateAdsRequest(
     google_rpc_Status_set_code(error_detail, GRPC_STATUS_INVALID_ARGUMENT);
     // Error description comes from the status that was passed in.
     error_string_storage = std::string(status.message());
-    // Truncate an oversized error description so the NACK itself stays
-    // under the server's 4 MiB receive cap (see kMaxNackErrorDetailSize).
-    // The description grows with the invalid resource (one error per
-    // invalid route, cluster or listener), so without this the NACK is
-    // rejected and the control plane never sees the rejection.
-    if (error_string_storage.size() > kMaxNackErrorDetailSize) {
-      // Truncate at a UTF-8 character boundary: cutting mid-character
-      // would leave invalid UTF-8 in the message string field, and the
-      // control plane rejects the whole DiscoveryRequest on UTF-8
-      // validation. Walk back over continuation bytes (10xxxxxx) to the
-      // start of the split character and drop it entirely.
-      size_t truncation_point = kMaxNackErrorDetailSize;
-      while (truncation_point > 0 &&
-             (static_cast<unsigned char>(
-                  error_string_storage[truncation_point]) &
-              0xC0) == 0x80) {
-        --truncation_point;
-      }
-      const size_t num_truncated_bytes =
-          error_string_storage.size() - truncation_point;
-      error_string_storage = absl::StrCat(
-          error_string_storage.substr(0, truncation_point), "... (",
-          num_truncated_bytes, " bytes truncated)");
-    }
-    upb_StringView error_description =
-        StdStringToUpbString(error_string_storage);
-    google_rpc_Status_set_message(error_detail, error_description);
   }
   // Populate node.
   if (!sent_initial_message_) {
@@ -928,6 +913,69 @@ std::string XdsClient::XdsChannel::AdsCall::CreateAdsRequest(
   for (const std::string& resource_name : resource_names) {
     envoy_service_discovery_v3_DiscoveryRequest_add_resource_names(
         request, StdStringToUpbString(resource_name), arena.ptr());
+  }
+  if (error_detail != nullptr) {
+    // Measure the request as it stands: the error_detail carries only
+    // the code so far, and its message is still unset, so this is the
+    // serialized size of everything except the error message itself.
+    // Budget the message against what remains under the server's 4 MiB
+    // receive cap, instead of assuming a fixed headroom for the other
+    // fields (which can be arbitrarily large, e.g. hundreds of long
+    // resource names, so no fixed headroom can guarantee the cap).
+    const size_t size_without_error_message =
+        SerializeDiscoveryRequest(arena.ptr(), request).size();
+    const size_t max_error_message_size =
+        size_without_error_message + kMaxErrorDetailOverhead >=
+                kMaxDiscoveryRequestSize
+            ? 0
+            : kMaxDiscoveryRequestSize - size_without_error_message -
+                  kMaxErrorDetailOverhead;
+    // Truncate an oversized error description so the NACK itself stays
+    // under the server's 4 MiB receive cap. The description grows with
+    // the invalid resource (one error per invalid route, cluster or
+    // listener), so without this the NACK is rejected and the control
+    // plane never sees the rejection.
+    if (error_string_storage.size() > max_error_message_size) {
+      // The truncation marker "... (<N> bytes truncated)" is 22 fixed
+      // characters plus the decimal digits of N, and N is at most the
+      // original message size, so reserve 22 + digits(original size)
+      // bytes for it.
+      size_t num_digits = 1;
+      for (size_t n = error_string_storage.size(); n >= 10; n /= 10) {
+        ++num_digits;
+      }
+      const size_t suffix_size = 22 + num_digits;
+      if (max_error_message_size < suffix_size) {
+        // Not even room for the truncation marker (only reachable when
+        // the other fields alone nearly fill the request); send an
+        // empty message rather than a silently truncated one. The NACK
+        // still carries the INVALID_ARGUMENT code. (If the other fields
+        // alone already exceed the cap, no error_detail trimming can
+        // make the NACK fit; that is out of scope here.)
+        error_string_storage.clear();
+      } else {
+        // Truncate at a UTF-8 character boundary: cutting mid-character
+        // would leave invalid UTF-8 in the message string field, and the
+        // control plane rejects the whole DiscoveryRequest on UTF-8
+        // validation. Walk back over continuation bytes (10xxxxxx) to the
+        // start of the split character and drop it entirely.
+        size_t truncation_point = max_error_message_size - suffix_size;
+        while (truncation_point > 0 &&
+               (static_cast<unsigned char>(
+                    error_string_storage[truncation_point]) &
+                0xC0) == 0x80) {
+          --truncation_point;
+        }
+        const size_t num_truncated_bytes =
+            error_string_storage.size() - truncation_point;
+        error_string_storage = absl::StrCat(
+            error_string_storage.substr(0, truncation_point), "... (",
+            num_truncated_bytes, " bytes truncated)");
+      }
+    }
+    upb_StringView error_description =
+        StdStringToUpbString(error_string_storage);
+    google_rpc_Status_set_message(error_detail, error_description);
   }
   MaybeLogDiscoveryRequest(xds_client(), xds_client()->def_pool_.ptr(),
                            request);

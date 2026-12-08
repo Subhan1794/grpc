@@ -1975,9 +1975,16 @@ TEST_F(XdsClientTest, NackErrorDetailTruncatedWhenOversized) {
   const size_t kFourMiB = 4 * 1024 * 1024;
   // The truncated error_detail must fit under the 4 MiB receive cap...
   EXPECT_LT(error_detail.size(), kFourMiB);
-  // ...but must retain most of the bound (i.e. the fix must not
-  // over-truncate to a small size)...
+  // ...but must retain most of the budget left after the other fields
+  // (i.e. the fix must not over-truncate to a small size)...
   EXPECT_GT(error_detail.size(), kFourMiB - 4096);
+  // ...and the whole serialized NACK -- not just the error_detail --
+  // must fit under the 4 MiB receive cap, since the other fields
+  // (type_url, resource names, nonce, version info) also count towards
+  // it. This is the guarantee the fix provides: the error_detail is
+  // budgeted against the actual serialized size of the rest of the
+  // request, not against a fixed headroom.
+  EXPECT_LT(request->ByteSizeLong(), kFourMiB);
   // ...must keep the first errors intact (the long name continues past
   // "foo1", so only the name prefix is checked here)...
   EXPECT_THAT(error_detail, ::testing::StartsWith(
