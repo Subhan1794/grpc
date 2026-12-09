@@ -32,7 +32,6 @@
 #include <grpc/support/time.h>
 
 #include <string.h>
-#include <sys/socket.h>
 
 #include <string>
 
@@ -57,6 +56,14 @@
 // This test drives the server side of the connection with raw socket I/O on
 // the endpoint pair's server fd, so it only runs where POSIX sockets exist.
 #ifdef GRPC_POSIX_SOCKET_TCP
+
+#include <sys/socket.h>
+
+// MSG_NOSIGNAL is Linux-only; macOS does not define it. The peer stays open
+// while the test pumps, so a plain send() is fine there.
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
 
 namespace grpc_core {
 namespace {
